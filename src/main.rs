@@ -69,6 +69,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        // A hidden window with vsync on can block forever in SwapBuffers.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         persist_window: false,
         ..Default::default()
     };

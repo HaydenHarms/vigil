@@ -146,6 +146,7 @@ impl eframe::App for App {
                     window.hide();
                 } else {
                     window.sync_minimized(minimized);
+                    window.take_focus();
                 }
             }
         }
@@ -180,7 +181,12 @@ impl eframe::App for App {
                 );
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Never schedule frames while hidden: painting a hidden GL window can
+        // block in SwapBuffers and freeze the UI thread (and the tray with it).
+        // `Window::show` requests a repaint when the window comes back.
+        if !self.window.as_ref().is_some_and(Window::hidden) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

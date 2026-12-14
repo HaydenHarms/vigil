@@ -1,6 +1,10 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::{mpsc::Sender, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+    Arc,
+};
 use std::thread::JoinHandle;
 
 use raw_window_handle::RawWindowHandle;
@@ -70,15 +74,18 @@ pub fn single_instance() -> Result<Option<Instance>> {
 #[derive(Clone)]
 pub struct Window {
     hwnd: isize,
-    state: Arc<Mutex<WindowState>>,
+    state: Arc<WindowState>,
     requests: Sender<Request>,
     ctx: eframe::egui::Context,
 }
 
+// Plain atomics, never a lock: `show` runs on the listener thread and must not
+// hold anything the UI thread waits for while it talks to Win32.
 struct WindowState {
-    hidden: bool,
-    sampling: bool,
-    closed: bool,
+    hidden: AtomicBool,
+    sampling: AtomicBool,
+    closed: AtomicBool,
+    focus: AtomicBool,
 }
 
 impl Window {
@@ -93,67 +100,87 @@ impl Window {
         };
         Some(Self {
             hwnd: raw.hwnd.get(),
-            state: Arc::new(Mutex::new(WindowState {
-                hidden: !visible,
-                sampling: visible,
-                closed: false,
-            })),
+            state: Arc::new(WindowState {
+                hidden: AtomicBool::new(!visible),
+                sampling: AtomicBool::new(visible),
+                closed: AtomicBool::new(false),
+                focus: AtomicBool::new(false),
+            }),
             requests,
             ctx,
         })
     }
 
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut _)
+    }
+
+    /// Safe from any thread. Only asynchronous Win32 calls here: a synchronous
+    /// one (such as SetForegroundWindow) from the listener thread waits on the
+    /// UI thread and can freeze the app. Activation happens in `take_focus`.
     pub fn show(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
+        if self.state.closed.load(Ordering::Acquire) {
             return;
         }
         // SAFETY: The app stops the listener before the HWND is destroyed.
-        // Use asynchronous Win32 dispatch so a waiting UI thread cannot deadlock.
         unsafe {
-            let hwnd = HWND(self.hwnd as *mut _);
+            let hwnd = self.hwnd();
             let command = if IsIconic(hwnd).as_bool() {
                 SW_RESTORE
             } else {
                 SW_SHOW
             };
             let _ = ShowWindowAsync(hwnd, command);
-            let _ = SetForegroundWindow(hwnd);
         }
-        state.hidden = false;
-        state.sampling = true;
-        let _ = self.requests.send(Request::Visible(true));
+        self.state.hidden.store(false, Ordering::Release);
+        self.state.focus.store(true, Ordering::Release);
+        if !self.state.sampling.swap(true, Ordering::AcqRel) {
+            let _ = self.requests.send(Request::Visible(true));
+        }
         self.ctx.request_repaint();
     }
 
+    /// UI thread only: bring the window to the front after `show`.
+    pub fn take_focus(&self) {
+        if self.state.focus.swap(false, Ordering::AcqRel) {
+            // SAFETY: Called on the thread that owns the live window.
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd());
+            }
+        }
+    }
+
     pub fn hide(&self) {
-        let mut state = self.state.lock().unwrap();
         // SAFETY: Called on the owning UI thread while the window is live.
         unsafe {
-            let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_HIDE);
+            let _ = ShowWindow(self.hwnd(), SW_HIDE);
         }
-        state.hidden = true;
-        state.sampling = false;
-        let _ = self.requests.send(Request::Visible(false));
+        self.state.hidden.store(true, Ordering::Release);
+        if self.state.sampling.swap(false, Ordering::AcqRel) {
+            let _ = self.requests.send(Request::Visible(false));
+        }
     }
 
     pub fn sync_minimized(&self, minimized: Option<bool>) {
-        let mut state = self.state.lock().unwrap();
         if let Some(minimized) = minimized {
             // A hidden window does not receive frame callbacks.
-            if !state.hidden && state.sampling == minimized {
-                state.sampling = !minimized;
+            if !self.hidden() && self.state.sampling.load(Ordering::Acquire) == minimized {
+                self.state.sampling.store(!minimized, Ordering::Release);
                 let _ = self.requests.send(Request::Visible(!minimized));
             }
         }
     }
 
     pub fn hidden(&self) -> bool {
-        self.state.lock().unwrap().hidden
+        self.state.hidden.load(Ordering::Acquire)
+    }
+
+    fn closed(&self) -> bool {
+        self.state.closed.load(Ordering::Acquire)
     }
 
     pub fn close(&self) {
-        self.state.lock().unwrap().closed = true;
+        self.state.closed.store(true, Ordering::Release);
     }
 }
 
@@ -172,7 +199,7 @@ impl Instance {
             if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
                 break;
             }
-            if target.state.lock().unwrap().closed {
+            if target.closed() {
                 break;
             }
             target.show();
