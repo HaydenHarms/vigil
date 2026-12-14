@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -595,5 +595,96 @@ pub fn end_task(target: &crate::sampler::Process) -> std::result::Result<(), Str
             return Err("This process has already exited.".into());
         }
         TerminateProcess(handle.0, 1).map_err(describe)
+    }
+}
+
+/// One row of the kernel's process list.
+pub struct RawProcess {
+    pub pid: u32,
+    pub name: String,
+    /// Creation time as a FILETIME (100 ns ticks since 1601).
+    pub created: u64,
+    /// User + kernel CPU time in 100 ns ticks.
+    pub cpu_time: u64,
+    /// Private working set in bytes (Task Manager's "Memory" column).
+    pub private_ws: u64,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+/// Every process in one system call, without opening any process handles.
+/// This is what Task Manager does; sysinfo opens each process and spread the
+/// work over every core, which spiked the whole CPU for a moment.
+/// `buffer` is reused between calls and grows as needed.
+pub fn processes(buffer: &mut Vec<u64>) -> Vec<RawProcess> {
+    if buffer.is_empty() {
+        buffer.resize(64 * 1024, 0);
+    }
+    loop {
+        let bytes = (buffer.len() * 8).min(u32::MAX as usize) as u32;
+        let mut needed = 0_u32;
+        // SAFETY: The buffer is writable for `bytes` bytes and 8-byte aligned.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                &mut needed,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let want = (needed as usize).max(bytes as usize * 2) / 8 + 4096;
+            buffer.resize(want, 0);
+            continue;
+        }
+        if status < 0 {
+            return Vec::new();
+        }
+        let base = buffer.as_ptr().cast::<u8>();
+        let end = bytes as usize;
+        let mut out = Vec::with_capacity(512);
+        let mut offset = 0_usize;
+        loop {
+            if offset + 96 > end {
+                break;
+            }
+            // SAFETY: Offsets follow the documented x64 layout of
+            // SYSTEM_PROCESS_INFORMATION and stay inside the filled buffer;
+            // reads are unaligned-safe. The image name points into the same
+            // buffer, which the kernel filled for this call.
+            unsafe {
+                let at = base.add(offset);
+                let read_u64 = |field: usize| at.add(field).cast::<u64>().read_unaligned();
+                let next = at.cast::<u32>().read_unaligned() as usize;
+                let pid = read_u64(80) as u32;
+                let name_len = at.add(56).cast::<u16>().read_unaligned() as usize / 2;
+                let name_ptr = read_u64(64) as *const u16;
+                let name = if pid == 0 {
+                    "System Idle Process".to_owned()
+                } else if name_ptr.is_null() || name_len == 0 {
+                    "System".to_owned()
+                } else {
+                    String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, name_len))
+                };
+                out.push(RawProcess {
+                    pid,
+                    name,
+                    created: read_u64(32),
+                    cpu_time: read_u64(40).wrapping_add(read_u64(48)),
+                    private_ws: read_u64(8),
+                });
+                if next == 0 {
+                    break;
+                }
+                offset += next;
+            }
+        }
+        return out;
     }
 }

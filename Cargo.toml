@@ -6,7 +6,7 @@ description = "A fast, Foundry-styled task manager for Windows"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
-sysinfo = "0.39"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 tray-icon = "0.26"
 raw-window-handle = "0.6"
 png = "0.18"

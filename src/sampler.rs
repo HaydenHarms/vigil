@@ -1,8 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::System;
+
+use crate::win::RawProcess;
 
 pub const HISTORY: usize = 60;
 const SECOND: Duration = Duration::from_secs(1);
@@ -94,6 +96,8 @@ fn sample(
     let mut global_due = Instant::now();
     let mut process_due = visible.then(Instant::now);
     let mut warmup = visible;
+    let mut buffer = Vec::new();
+    let mut cpu = CpuTracker::default();
     loop {
         let now = Instant::now();
         let global = now >= global_due;
@@ -118,24 +122,8 @@ fn sample(
             *published.lock().unwrap() = snapshot.clone();
         }
         if full {
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
-            );
-            snapshot.processes = Arc::new(
-                system
-                    .processes()
-                    .values()
-                    .map(|p| Process {
-                        pid: p.pid().as_u32(),
-                        started: p.start_time(),
-                        name: p.name().to_string_lossy().into_owned(),
-                        cpu: p.cpu_usage() / snapshot.cores as f32,
-                        memory: p.memory(),
-                    })
-                    .collect(),
-            );
+            let raw = crate::win::processes(&mut buffer);
+            snapshot.processes = Arc::new(cpu.update(raw, Instant::now(), snapshot.cores));
             snapshot.process_cpu_ready = !warmup;
             process_due = Some(Instant::now() + if warmup { WARMUP } else { SECOND });
             warmup = false;
@@ -158,6 +146,53 @@ fn sample(
             _ => {}
         }
     }
+}
+
+/// Turns cumulative CPU times into per-interval percentages of the whole
+/// machine, keyed by (pid, creation time) so a reused PID starts fresh.
+#[derive(Default)]
+struct CpuTracker {
+    last: HashMap<(u32, u64), u64>,
+    at: Option<Instant>,
+}
+
+impl CpuTracker {
+    fn update(&mut self, raw: Vec<RawProcess>, now: Instant, cores: usize) -> Vec<Process> {
+        let elapsed = self
+            .at
+            .replace(now)
+            .map(|then| now.duration_since(then).as_nanos() as u64 / 100);
+        let mut last = HashMap::with_capacity(raw.len());
+        let processes = raw
+            .into_iter()
+            .filter(|p| p.pid != 0)
+            .map(|p| {
+                let key = (p.pid, p.created);
+                let cpu = match (elapsed, self.last.get(&key)) {
+                    (Some(ticks), Some(&before)) => {
+                        cpu_percent(p.cpu_time.saturating_sub(before), ticks, cores)
+                    }
+                    _ => 0.0,
+                };
+                last.insert(key, p.cpu_time);
+                Process {
+                    pid: p.pid,
+                    started: (p.created / 10_000_000).saturating_sub(11_644_473_600),
+                    name: p.name,
+                    cpu,
+                    memory: p.private_ws,
+                }
+            })
+            .collect();
+        self.last = last;
+        processes
+    }
+}
+
+/// CPU used over an interval as a percentage of all cores.
+fn cpu_percent(cpu_ticks: u64, elapsed_ticks: u64, cores: usize) -> f32 {
+    let capacity = elapsed_ticks.saturating_mul(cores.max(1) as u64).max(1);
+    (cpu_ticks as f64 / capacity as f64 * 100.0).min(100.0) as f32
 }
 
 pub fn critical(pid: u32, name: &str) -> bool {
@@ -183,6 +218,43 @@ pub fn critical(pid: u32, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(pid: u32, created: u64, cpu_time: u64) -> RawProcess {
+        RawProcess {
+            pid,
+            name: format!("p{pid}"),
+            created,
+            cpu_time,
+            private_ws: 0,
+        }
+    }
+
+    #[test]
+    fn cpu_percent_is_share_of_all_cores() {
+        assert_eq!(cpu_percent(10_000_000, 10_000_000, 1), 100.0);
+        assert_eq!(cpu_percent(10_000_000, 10_000_000, 8), 12.5);
+        assert_eq!(cpu_percent(0, 0, 0), 0.0);
+        assert_eq!(cpu_percent(50, 10, 1), 100.0);
+    }
+
+    #[test]
+    fn tracker_uses_deltas_and_resets_reused_pids() {
+        let mut tracker = CpuTracker::default();
+        let start = Instant::now();
+        let first = tracker.update(vec![raw(0, 1, 5), raw(8, 1, 100)], start, 2);
+        assert_eq!(first.len(), 1, "the idle process is dropped");
+        assert_eq!(first[0].cpu, 0.0, "no interval yet");
+        let later = start + Duration::from_secs(1);
+        let second = tracker.update(vec![raw(8, 1, 100 + 10_000_000), raw(9, 2, 7)], later, 2);
+        assert_eq!(second[0].cpu, 50.0);
+        assert_eq!(second[1].cpu, 0.0, "new process has no baseline");
+        let reused = tracker.update(
+            vec![raw(8, 3, 99_999_999)],
+            later + Duration::from_secs(1),
+            2,
+        );
+        assert_eq!(reused[0].cpu, 0.0, "same pid, new process");
+    }
 
     #[test]
     fn ring_retains_latest_in_order() {
