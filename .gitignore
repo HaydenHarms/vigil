@@ -2,3 +2,4 @@
 /docs/reference/
 *.png
 !docs/screenshots/*.png
+/.claude/

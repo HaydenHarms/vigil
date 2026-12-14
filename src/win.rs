@@ -1,0 +1,572 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{mpsc::Sender, Arc, Mutex};
+use std::thread::JoinHandle;
+
+use raw_window_handle::RawWindowHandle;
+use windows::core::{w, Error, Result, PCWSTR, PWSTR};
+use windows::Win32::{
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+        FILETIME, HANDLE, HWND, SYSTEMTIME, WAIT_OBJECT_0,
+    },
+    System::{
+        Console::{AttachConsole, ATTACH_PARENT_PROCESS},
+        ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION},
+        Registry::*,
+        SystemInformation::GetSystemTimeAsFileTime,
+        Threading::*,
+        Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    },
+    UI::{Shell::IsUserAnAdmin, WindowsAndMessaging::*},
+};
+
+use crate::sampler::Request;
+
+struct Handle(HANDLE);
+
+// The kernel owns the handle. Win32 permits waiting and signaling from different threads.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: This object owns one live kernel handle.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub struct Instance {
+    _mutex: Handle,
+    event: Arc<Handle>,
+}
+
+pub fn single_instance() -> Result<Option<Instance>> {
+    // SAFETY: Both names are static, terminated UTF-16 strings.
+    unsafe {
+        let event = Arc::new(Handle(CreateEventW(
+            None,
+            false,
+            false,
+            w!("Local\\Vigil.Show"),
+        )?));
+        let mutex = Handle(CreateMutexW(None, false, w!("Local\\Vigil.Instance"))?);
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        if already_running {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            SetEvent(event.0)?;
+            Ok(None)
+        } else {
+            Ok(Some(Instance {
+                _mutex: mutex,
+                event,
+            }))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Window {
+    hwnd: isize,
+    state: Arc<Mutex<WindowState>>,
+    requests: Sender<Request>,
+    ctx: eframe::egui::Context,
+}
+
+struct WindowState {
+    hidden: bool,
+    sampling: bool,
+    closed: bool,
+}
+
+impl Window {
+    pub fn new(
+        raw: RawWindowHandle,
+        visible: bool,
+        requests: Sender<Request>,
+        ctx: eframe::egui::Context,
+    ) -> Option<Self> {
+        let RawWindowHandle::Win32(raw) = raw else {
+            return None;
+        };
+        Some(Self {
+            hwnd: raw.hwnd.get(),
+            state: Arc::new(Mutex::new(WindowState {
+                hidden: !visible,
+                sampling: visible,
+                closed: false,
+            })),
+            requests,
+            ctx,
+        })
+    }
+
+    pub fn show(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        // SAFETY: The app stops the listener before the HWND is destroyed.
+        // Use asynchronous Win32 dispatch so a waiting UI thread cannot deadlock.
+        unsafe {
+            let hwnd = HWND(self.hwnd as *mut _);
+            let command = if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindowAsync(hwnd, command);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        state.hidden = false;
+        state.sampling = true;
+        let _ = self.requests.send(Request::Visible(true));
+        self.ctx.request_repaint();
+    }
+
+    pub fn hide(&self) {
+        let mut state = self.state.lock().unwrap();
+        // SAFETY: Called on the owning UI thread while the window is live.
+        unsafe {
+            let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_HIDE);
+        }
+        state.hidden = true;
+        state.sampling = false;
+        let _ = self.requests.send(Request::Visible(false));
+    }
+
+    pub fn sync_minimized(&self, minimized: Option<bool>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(minimized) = minimized {
+            // A hidden window does not receive frame callbacks.
+            if !state.hidden && state.sampling == minimized {
+                state.sampling = !minimized;
+                let _ = self.requests.send(Request::Visible(!minimized));
+            }
+        }
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.state.lock().unwrap().hidden
+    }
+
+    pub fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+    }
+}
+
+pub struct Listener {
+    instance: Instance,
+    window: Window,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Instance {
+    pub fn listen(self, window: Window) -> Listener {
+        let event = self.event.clone();
+        let target = window.clone();
+        let worker = std::thread::spawn(move || loop {
+            // SAFETY: The Arc keeps the event alive while this thread waits.
+            if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
+                break;
+            }
+            if target.state.lock().unwrap().closed {
+                break;
+            }
+            target.show();
+        });
+        Listener {
+            instance: self,
+            window,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.window.close();
+        // SAFETY: The event remains valid until after the worker joins.
+        unsafe {
+            let _ = SetEvent(self.instance.event.0);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub fn attach_console() {
+    // SAFETY: This constant requests the console of the parent process.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+pub fn process_count() -> usize {
+    let mut info = PERFORMANCE_INFORMATION::default();
+    // SAFETY: The output points to an initialized struct of the declared size.
+    unsafe {
+        if GetPerformanceInfo(
+            &mut info,
+            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        )
+        .is_ok()
+        {
+            info.ProcessCount as usize
+        } else {
+            0
+        }
+    }
+}
+
+pub fn filetime() -> u64 {
+    // SAFETY: This function returns the timestamp by value.
+    let value = unsafe { GetSystemTimeAsFileTime() };
+    (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+}
+
+#[derive(Clone, Copy)]
+pub enum Hive {
+    User,
+    Machine,
+}
+
+impl Hive {
+    fn key(self) -> HKEY {
+        match self {
+            Self::User => HKEY_CURRENT_USER,
+            Self::Machine => HKEY_LOCAL_MACHINE,
+        }
+    }
+}
+
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: This wrapper owns a key opened or created by Win32.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+fn open(hive: Hive, path: &str, access: REG_SAM_FLAGS) -> Result<Option<Key>> {
+    let path = wide(path);
+    let mut key = HKEY::default();
+    // SAFETY: The path is terminated, and the output is writable.
+    let status = unsafe {
+        RegOpenKeyExW(
+            hive.key(),
+            PCWSTR(path.as_ptr()),
+            None,
+            access | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status.ok()?;
+    Ok(Some(Key(key)))
+}
+
+pub fn strings(hive: Hive, path: &str) -> Result<Vec<(String, String)>> {
+    let Some(key) = open(hive, path, KEY_QUERY_VALUE)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    let mut name = vec![0_u16; 16_384];
+    let mut data = vec![0_u8; 65_536];
+    for index in 0.. {
+        let mut name_len = name.len() as u32;
+        let mut data_len = data.len() as u32;
+        let mut kind = 0;
+        // SAFETY: Both output buffers are writable for the supplied lengths.
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == windows::Win32::Foundation::ERROR_MORE_DATA {
+            continue;
+        }
+        status.ok()?;
+        if kind == REG_SZ.0 || kind == REG_EXPAND_SZ.0 {
+            let value = data[..data_len as usize]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .take_while(|&word| word != 0)
+                .collect::<Vec<_>>();
+            entries.push((
+                String::from_utf16_lossy(&name[..name_len as usize]),
+                String::from_utf16_lossy(&value),
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+pub fn approval(hive: Hive, path: &str, name: &str) -> Result<Option<[u8; 12]>> {
+    let path = wide(path);
+    let name = wide(name);
+    let mut data = [0_u8; 12];
+    let mut len = data.len() as u32;
+    // SAFETY: The strings are terminated and the supplied buffer is writable for len bytes.
+    let status = unsafe {
+        RegGetValueW(
+            hive.key(),
+            PCWSTR(path.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        _ => {
+            status.ok()?;
+            Ok((len == 12).then_some(data))
+        }
+    }
+}
+
+fn write(
+    hive: Hive,
+    path: &str,
+    name: &str,
+    kind: REG_VALUE_TYPE,
+    data: Option<&[u8]>,
+) -> Result<()> {
+    let name = wide(name);
+    let key = if data.is_some() {
+        let path = wide(path);
+        let mut key = HKEY::default();
+        // SAFETY: The path is terminated and the output key is writable.
+        unsafe {
+            RegCreateKeyExW(
+                hive.key(),
+                PCWSTR(path.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_WOW64_64KEY,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()?;
+        }
+        Key(key)
+    } else {
+        let Some(key) = open(hive, path, KEY_SET_VALUE)? else {
+            return Ok(());
+        };
+        key
+    };
+    // SAFETY: The key is live, name terminated, and the data slice valid for the call.
+    unsafe {
+        if let Some(data) = data {
+            RegSetValueExW(key.0, PCWSTR(name.as_ptr()), None, kind, Some(data)).ok()
+        } else {
+            let status = RegDeleteValueW(key.0, PCWSTR(name.as_ptr()));
+            if status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                status.ok()
+            }
+        }
+    }
+}
+
+pub fn set_approval(hive: Hive, path: &str, name: &str, data: &[u8; 12]) -> Result<()> {
+    write(hive, path, name, REG_BINARY, Some(data))
+}
+
+pub const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn executable_argument(suffix: &str) -> std::io::Result<Vec<u8>> {
+    let mut value = vec![u16::from(b'"')];
+    value.extend(std::env::current_exe()?.as_os_str().encode_wide());
+    value.extend(format!("\"{suffix}").encode_utf16());
+    value.push(0);
+    Ok(value.into_iter().flat_map(u16::to_le_bytes).collect())
+}
+
+pub fn autostart(on: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let value = on
+        .then(|| executable_argument(" --background"))
+        .transpose()?;
+    write(Hive::User, RUN, "Vigil", REG_SZ, value.as_deref())?;
+    Ok(())
+}
+
+pub fn hook(on: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: This Win32 function takes no parameters.
+    if !unsafe { IsUserAnAdmin().as_bool() } {
+        return Err("The Task Manager hook requires an administrator console.".into());
+    }
+    const IFEO: &str =
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+    let value = on.then(|| executable_argument("")).transpose()?;
+    if !on {
+        let installed = strings(Hive::Machine, IFEO)?
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Debugger"));
+        if let Some((_, command)) = installed {
+            let expected = format!("\"{}\"", std::env::current_exe()?.display());
+            if !command.eq_ignore_ascii_case(&expected) {
+                return Err(
+                    "The installed Task Manager debugger points to a different executable.".into(),
+                );
+            }
+        }
+    } else if strings(Hive::Machine, IFEO)?
+        .into_iter()
+        .any(|(name, command)| {
+            name.eq_ignore_ascii_case("Debugger")
+                && std::env::current_exe().is_ok_and(|exe| {
+                    !command.eq_ignore_ascii_case(&format!("\"{}\"", exe.display()))
+                })
+        })
+    {
+        return Err("A different Task Manager debugger is already registered.".into());
+    }
+    write(Hive::Machine, IFEO, "Debugger", REG_SZ, value.as_deref()).map_err(Error::into)
+}
+
+pub fn boot_caption(uptime: u64) -> String {
+    if uptime == 0 {
+        return "Waiting for uptime".into();
+    }
+    let boot = filetime().saturating_sub(uptime.saturating_mul(10_000_000));
+    let boot = FILETIME {
+        dwLowDateTime: boot as u32,
+        dwHighDateTime: (boot >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: All pointers refer to initialized structs. None selects the current time zone.
+    let converted = unsafe {
+        FileTimeToSystemTime(&boot, &mut utc)
+            .and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut local))
+    };
+    if converted.is_err() {
+        return "Since Windows started".into();
+    }
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][usize::from(local.wDayOfWeek)];
+    format!("Since {day} {}:{:02}", local.wHour, local.wMinute)
+}
+
+pub fn logical_cores() -> usize {
+    // SAFETY: This sentinel requests the total across Windows processor groups.
+    (unsafe { GetActiveProcessorCount(u16::MAX) } as usize).max(1)
+}
+
+#[derive(Clone, Copy)]
+pub struct CpuTimes {
+    idle: u64,
+    total: u64,
+}
+
+impl CpuTimes {
+    pub fn usage_since(&self, previous: Self) -> f32 {
+        let total = self.total.saturating_sub(previous.total);
+        let idle = self.idle.saturating_sub(previous.idle);
+        total.saturating_sub(idle) as f32 / total.max(1) as f32 * 100.0
+    }
+}
+
+pub fn cpu_times() -> Option<CpuTimes> {
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: Each optional output points to a separate writable FILETIME.
+    unsafe {
+        GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
+    }
+    let ticks =
+        |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some(CpuTimes {
+        idle: ticks(idle),
+        total: ticks(kernel) + ticks(user),
+    })
+}
+
+pub fn end_task(target: &crate::sampler::Process) -> std::result::Result<(), String> {
+    use crate::sampler::critical;
+
+    if critical(target.pid, &target.name) {
+        return Err("Vigil protects this process.".into());
+    }
+    let (mut created, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let mut image = vec![0_u16; 32_768];
+    let mut len = image.len() as u32;
+    let mut protected = windows::core::BOOL::default();
+    let describe = |error: Error| format!("Could not end task. {error}");
+    // SAFETY: The handle is owned by this scope. All output pointers refer to
+    // writable data, and the same handle is checked and used for termination.
+    unsafe {
+        let handle = Handle(
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                false,
+                target.pid,
+            )
+            .map_err(describe)?,
+        );
+        GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user)
+            .map_err(describe)?;
+        let seconds = (u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+            / 10_000_000;
+        if seconds.saturating_sub(11_644_473_600) != target.started {
+            return Err("This process has already exited.".into());
+        }
+        IsProcessCritical(handle.0, &mut protected).map_err(describe)?;
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(image.as_mut_ptr()),
+            &mut len,
+        )
+        .map_err(describe)?;
+        let image = String::from_utf16_lossy(&image[..len as usize]);
+        let name = image.rsplit('\\').next().unwrap_or(&image);
+        if protected.as_bool() || critical(target.pid, name) {
+            return Err("Vigil protects this process.".into());
+        }
+        if !name.eq_ignore_ascii_case(&target.name) {
+            return Err("This process has already exited.".into());
+        }
+        TerminateProcess(handle.0, 1).map_err(describe)
+    }
+}

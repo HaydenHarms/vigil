@@ -1,0 +1,37 @@
+[package]
+name = "vigil"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, Foundry-styled task manager for Windows"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+sysinfo = "0.39"
+tray-icon = "0.26"
+raw-window-handle = "0.6"
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Time",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[profile.dev]
+opt-level = 1
+strip = "debuginfo"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
