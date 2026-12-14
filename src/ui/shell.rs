@@ -12,7 +12,7 @@ pub fn top(ui: &mut Ui, page: Page, icons: bool, query: &mut String) {
         .show(ui, |ui| {
             let bounds = ui.max_rect();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                widgets::icon(ui, icons, '\u{e9d9}', T.accent_text);
+                widgets::logo(ui, T.icon_size);
                 ui.label(T.label("VIGIL"));
                 ui.separator();
                 ui.label(T.strong(page.title(), T.title));

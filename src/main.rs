@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod format;
+mod logo;
 mod sampler;
 mod startup_apps;
 mod theme;

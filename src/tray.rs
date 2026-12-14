@@ -61,20 +61,5 @@ impl Drop for Tray {
 }
 
 fn icon() -> Result<Icon, tray_icon::BadIcon> {
-    let center = (T.tray_size - 1) as f32 / 2.0;
-    let mut data = Vec::new();
-    for y in 0..T.tray_size {
-        for x in 0..T.tray_size {
-            let distance = (x as f32 - center).hypot(y as f32 - center);
-            let color = if distance > T.tray_outer {
-                eframe::egui::Color32::TRANSPARENT
-            } else if distance > T.tray_inner {
-                T.accent
-            } else {
-                T.chrome
-            };
-            data.extend(color.to_array());
-        }
-    }
-    Icon::from_rgba(data, T.tray_size, T.tray_size)
+    Icon::from_rgba(crate::logo::rgba(T.tray_size), T.tray_size, T.tray_size)
 }

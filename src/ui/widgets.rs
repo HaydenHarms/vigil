@@ -26,3 +26,13 @@ pub fn separator(ui: &mut Ui, y: f32, left: f32, right: f32) {
 pub fn clipped(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.add(egui::Label::new(text).truncate())
 }
+
+/// The Vigil logo (same ring as the tray and exe icon), drawn crisply at `size`.
+pub fn logo(ui: &mut Ui, size: f32) {
+    use crate::logo::{FILL, INNER, OUTER, RING};
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    let color = |c: [u8; 4]| egui::Color32::from_rgb(c[0], c[1], c[2]);
+    painter.circle_filled(rect.center(), OUTER * size, color(RING));
+    painter.circle_filled(rect.center(), INNER * size, color(FILL));
+}

@@ -11,6 +11,9 @@ tray-icon = "0.26"
 raw-window-handle = "0.6"
 png = "0.18"
 
+[build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

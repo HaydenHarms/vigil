@@ -43,8 +43,6 @@ pub struct Theme {
     pub search: f32,
     pub icon_size: f32,
     pub tray_size: u32,
-    pub tray_outer: f32,
-    pub tray_inner: f32,
     pub graph_height: f32,
     pub graph_line: f32,
     pub bar: f32,
@@ -101,8 +99,6 @@ pub const T: Theme = Theme {
     search: 220.0,
     icon_size: 14.0,
     tray_size: 32,
-    tray_outer: 14.0,
-    tray_inner: 9.0,
     graph_height: 218.0,
     graph_line: 1.5,
     bar: 3.0,
@@ -132,7 +128,12 @@ impl Theme {
         let builder = egui::ViewportBuilder::default()
             .with_inner_size(T.window_size)
             .with_min_inner_size(T.window_min)
-            .with_visible(!background);
+            .with_visible(!background)
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: crate::logo::rgba(64),
+                width: 64,
+                height: 64,
+            }));
         if shot {
             builder.with_position(T.shot_pos)
         } else {
