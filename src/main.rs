@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod disks;
 mod format;
 mod logo;
 mod sampler;
@@ -32,7 +33,9 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         Some("--uninstall-hook") => Ok(Command::Hook(false)),
         Some("--shot") => {
             let [_, out, rest @ ..] = args else {
-                return Err("Usage: vigil --shot <out.png> [--page overview|processes|startup]");
+                return Err(
+                    "Usage: vigil --shot <out.png> [--page overview|processes|disks|startup]",
+                );
             };
             let page = match rest {
                 [] => Page::Overview,
@@ -40,9 +43,10 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
                     "overview" => Page::Overview,
                     "processes" => Page::Processes,
                     "startup" => Page::Startup,
+                    "disks" => Page::Disks,
                     _ => return Err("Unknown screenshot page"),
                 },
-                _ => return Err("Expected --page overview|processes|startup"),
+                _ => return Err("Expected --page overview|processes|disks|startup"),
             };
             Ok(Command::Shot(out.into(), page))
         }

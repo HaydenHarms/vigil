@@ -8,6 +8,6 @@ A fast, Foundry-styled task manager for Windows, in Rust + egui. See SPEC.md.
     target\release\vigil.exe --autostart on|off
     target\release\vigil.exe --install-hook     # admin: Ctrl+Shift+Esc opens Vigil
     target\release\vigil.exe --uninstall-hook   # admin: back to Task Manager
-    target\release\vigil.exe --shot out.png --page overview|processes|startup
+    target\release\vigil.exe --shot out.png --page overview|processes|disks|startup
 
 Restyle everything from `src/theme.rs`.

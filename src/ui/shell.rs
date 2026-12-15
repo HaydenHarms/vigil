@@ -59,7 +59,7 @@ pub fn sidebar(ui: &mut Ui, page: &mut Page, icons: bool, host: &str, uptime: u6
                     ui.label(T.label("SYSTEM"));
                 });
             ui.spacing_mut().item_spacing.y = 0.0;
-            for item in [Page::Overview, Page::Processes, Page::Startup] {
+            for item in [Page::Overview, Page::Processes, Page::Disks, Page::Startup] {
                 let (row, response) = ui
                     .allocate_exact_size(egui::vec2(T.sidebar - T.hairline, T.nav), Sense::click());
                 let selected = *page == item;

@@ -14,6 +14,11 @@ use windows::Win32::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
         FILETIME, HANDLE, HWND, SYSTEMTIME, WAIT_OBJECT_0,
     },
+    Storage::FileSystem::{
+        CreateFileW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetDriveTypeW,
+        GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
     System::{
         Console::{AttachConsole, ATTACH_PARENT_PROCESS},
         ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION},
@@ -21,8 +26,12 @@ use windows::Win32::{
         SystemInformation::GetSystemTimeAsFileTime,
         Threading::*,
         Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        IO::DeviceIoControl,
     },
-    UI::{Shell::IsUserAnAdmin, WindowsAndMessaging::*},
+    UI::{
+        Shell::{IsUserAnAdmin, ShellExecuteW},
+        WindowsAndMessaging::*,
+    },
 };
 
 use crate::sampler::Request;
@@ -686,5 +695,239 @@ pub fn processes(buffer: &mut Vec<u64>) -> Vec<RawProcess> {
             }
         }
         return out;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drives
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadErrorMode(new: u32, old: *mut u32) -> i32;
+}
+
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
+const IOCTL_DISK_GET_PARTITION_INFO_EX: u32 = 0x0007_0048;
+const STORAGE_DEVICE_PROPERTY: u32 = 0;
+const STORAGE_SEEK_PENALTY_PROPERTY: u32 = 7;
+
+fn from_wide(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+/// Root paths of every mounted drive letter (`C:\`, `D:\`, ...).
+/// This only reads a bitmask from the kernel; it never touches the drives.
+pub fn drive_roots() -> Vec<String> {
+    let mut buffer = vec![0_u16; 512];
+    // SAFETY: The buffer is writable for its whole length.
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) } as usize;
+    if len == 0 || len > buffer.len() {
+        return Vec::new();
+    }
+    buffer[..len]
+        .split(|&c| c == 0)
+        .filter(|root| !root.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+/// Everything Windows reports about one drive. Can block on a slow drive;
+/// call it off the UI thread.
+pub fn drive(root: &str) -> crate::disks::Drive {
+    use crate::disks::{Drive, Kind};
+    // SAFETY: Only changes this thread's error mode, so an empty card reader
+    // fails quietly instead of popping up "There is no disk in the drive".
+    unsafe {
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut());
+    }
+    let path = wide(root);
+    let path = PCWSTR(path.as_ptr());
+    // SAFETY: `path` is a terminated UTF-16 string that outlives every call
+    // below, and every out-pointer refers to a live local.
+    unsafe {
+        let kind = match GetDriveTypeW(path) {
+            2 => Kind::Removable,
+            3 => Kind::Fixed,
+            4 => Kind::Network,
+            5 => Kind::Optical,
+            6 => Kind::Ram,
+            _ => Kind::Unknown,
+        };
+        let mut label = [0_u16; 261];
+        let mut file_system = [0_u16; 261];
+        let (mut serial, mut max_name, mut flags) = (0_u32, 0_u32, 0_u32);
+        let ready = GetVolumeInformationW(
+            path,
+            Some(&mut label),
+            Some(&mut serial),
+            Some(&mut max_name),
+            Some(&mut flags),
+            Some(&mut file_system),
+        )
+        .is_ok();
+        let (mut available, mut total, mut free) = (0_u64, 0_u64, 0_u64);
+        if ready {
+            let _ = GetDiskFreeSpaceExW(
+                path,
+                Some(&mut available),
+                Some(&mut total),
+                Some(&mut free),
+            );
+        }
+        let (mut sectors, mut bytes) = (0_u32, 0_u32);
+        let cluster = (ready
+            && GetDiskFreeSpaceW(path, Some(&mut sectors), Some(&mut bytes), None, None).is_ok())
+        .then(|| sectors.saturating_mul(bytes))
+        .filter(|&size| size > 0);
+        let mut guid = [0_u16; 64];
+        let volume_id = GetVolumeNameForVolumeMountPointW(path, &mut guid)
+            .ok()
+            .map(|()| from_wide(&guid));
+        let (device, disk_number, partition) = if kind == Kind::Network {
+            (None, None, None)
+        } else {
+            device_details(root)
+        };
+        Drive {
+            root: root.to_owned(),
+            kind,
+            ready,
+            label: from_wide(&label),
+            file_system: from_wide(&file_system),
+            serial: ready.then_some(serial),
+            max_name,
+            flags,
+            total,
+            free,
+            available,
+            cluster,
+            volume_id,
+            device,
+            disk_number,
+            partition,
+        }
+    }
+}
+
+type Details = (
+    Option<crate::disks::Device>,
+    Option<(u32, u32)>,
+    Option<crate::disks::Partition>,
+);
+
+/// Hardware details through the volume's device handle. Opening with no
+/// access rights needs no admin and doesn't lock the volume.
+fn device_details(root: &str) -> Details {
+    let name = wide(format!(r"\\.\{}", root.trim_end_matches('\\')));
+    // SAFETY: `name` is terminated; the handle is closed by `Handle`'s Drop.
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    } {
+        Ok(handle) => Handle(handle),
+        Err(_) => return (None, None, None),
+    };
+    let ioctl = |code: u32, input: &[u32], output: &mut [u64]| -> Option<usize> {
+        let mut returned = 0_u32;
+        // SAFETY: Both buffers are live for the call and sized as passed.
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                code,
+                (!input.is_empty()).then_some(input.as_ptr().cast()),
+                std::mem::size_of_val(input) as u32,
+                Some(output.as_mut_ptr().cast()),
+                std::mem::size_of_val(output) as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .ok()
+        .map(|()| returned as usize)
+    };
+
+    let mut buffer = vec![0_u64; 128];
+    let device = ioctl(
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &[STORAGE_DEVICE_PROPERTY, 0, 0],
+        &mut buffer,
+    )
+    .filter(|&len| len >= 32)
+    .map(|len| {
+        // SAFETY: Reinterpreting the filled u64 buffer as bytes.
+        let raw = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) };
+        let u32_at = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        let text = |at: usize| {
+            let offset = u32_at(at) as usize;
+            if offset == 0 || offset >= raw.len() {
+                return String::new();
+            }
+            let bytes = &raw[offset..];
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+        };
+        crate::disks::Device {
+            vendor: text(12),
+            product: text(16),
+            revision: text(20),
+            removable_media: raw[10] != 0,
+            bus: Some(u32_at(28) as i32),
+            solid_state: None,
+        }
+    });
+    let device = device.map(|mut device| {
+        let mut penalty = [0_u64; 2];
+        device.solid_state = ioctl(
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &[STORAGE_SEEK_PENALTY_PROPERTY, 0, 0],
+            &mut penalty,
+        )
+        .filter(|&len| len >= 9)
+        // DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty is the byte at 8.
+        .map(|_| penalty[1] & 0xFF == 0);
+        device
+    });
+
+    let mut number = [0_u64; 2];
+    let disk_number = ioctl(IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut number)
+        .filter(|&len| len >= 12)
+        // STORAGE_DEVICE_NUMBER { DeviceType, DeviceNumber, PartitionNumber }
+        .map(|_| ((number[0] >> 32) as u32, number[1] as u32));
+
+    let mut info = [0_u64; 18];
+    let partition = ioctl(IOCTL_DISK_GET_PARTITION_INFO_EX, &[], &mut info)
+        .filter(|&len| len >= 32)
+        // PARTITION_INFORMATION_EX { PartitionStyle, _, StartingOffset, PartitionLength, ... }
+        .map(|_| crate::disks::Partition {
+            gpt: info[0] as u32 == 1,
+            offset: info[1],
+            length: info[2],
+        });
+    (device, disk_number, partition)
+}
+
+/// Opens a drive in File Explorer.
+pub fn open_in_explorer(root: &str) {
+    let path = wide(root);
+    // SAFETY: Both strings are terminated and outlive the call.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
     }
 }

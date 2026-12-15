@@ -1,3 +1,4 @@
+mod disks;
 mod overview;
 mod processes;
 mod shell;
@@ -26,6 +27,7 @@ use crate::{
 pub enum Page {
     Overview,
     Processes,
+    Disks,
     Startup,
 }
 
@@ -34,6 +36,7 @@ impl Page {
         match self {
             Self::Overview => "Overview",
             Self::Processes => "Processes",
+            Self::Disks => "Disks",
             Self::Startup => "Startup apps",
         }
     }
@@ -42,6 +45,7 @@ impl Page {
         match self {
             Self::Overview => '\u{e80f}',
             Self::Processes => '\u{e9d9}',
+            Self::Disks => '\u{eda2}',
             Self::Startup => '\u{e7e8}',
         }
     }
@@ -61,6 +65,7 @@ pub struct App {
     icons: bool,
     sampler: Sampler,
     processes: processes::State,
+    disks: disks::State,
     startup: Option<(Vec<Entry>, Vec<String>)>,
     host: String,
     window: Option<Window>,
@@ -104,6 +109,7 @@ impl App {
             icons,
             sampler,
             processes: processes::State::default(),
+            disks: disks::State::default(),
             startup: None,
             host: sysinfo::System::host_name().unwrap_or_else(|| "Windows".into()),
             window,
@@ -157,6 +163,7 @@ impl eframe::App for App {
                 match self.page {
                     Page::Overview => snapshot.cpu_history.values().len() >= 2,
                     Page::Processes => snapshot.process_cpu_ready,
+                    Page::Disks => self.disks.ready(),
                     Page::Startup => true,
                 }
             };
@@ -203,6 +210,7 @@ impl eframe::App for App {
             .show(ui, |ui| match self.page {
                 Page::Overview => overview::show(ui, &snapshot, self.icons),
                 Page::Processes => self.processes.show(ui, &snapshot, &self.sampler),
+                Page::Disks => self.disks.show(ui, self.icons),
                 Page::Startup => {
                     let (entries, errors) = self.startup.get_or_insert_with(startup_apps::discover);
                     startup::show(ui, entries, errors);
