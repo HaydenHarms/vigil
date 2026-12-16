@@ -223,6 +223,9 @@ impl Theme {
             style.spacing.item_spacing = egui::vec2(self.gap, self.tight);
             style.spacing.button_padding = egui::vec2(self.gap, self.tight);
             style.spacing.interact_size.y = self.button;
+            // Text is part of the control it sits on: clicks go to the row,
+            // card or button, never to a text selection.
+            style.interaction.selectable_labels = false;
         });
         has_icons
     }
